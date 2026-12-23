@@ -1,0 +1,23 @@
+# Compiled plugin artifacts (publish NaviWeaver.ndp via GitHub Releases instead)
+*.wasm
+*.ndp
+
+# Go build/test artifacts
+*.test
+*.out
+coverage.txt
+
+# Environment and local config
+.env
+.env.*
+
+# Editor / IDE directories
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
