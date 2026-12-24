@@ -162,48 +162,93 @@ func runProfile(client *subsonicHostClient, profile PlaylistProfile, state Profi
 }
 
 // loadConfig reads plugin configuration values provided by Navidrome via Extism PDK.
-// Supports the new "profiles" array and falls back to legacy single-profile flat keys.
+// Reads the primary profile from the top-level grouped form fields, plus any
+// additional curated profiles from extra_profiles_json.
 func loadConfig() PluginConfig {
 	cfg := DefaultConfig()
 	cfg.Username = getCfgString("username", "")
 	cfg.ScheduleCron = getCfgString("schedule_cron", cfg.ScheduleCron)
 	cfg.RunNow = getCfgBool("run_now", cfg.RunNow)
 
-	if rawProfiles, ok := pdk.GetConfig("profiles"); ok && strings.TrimSpace(rawProfiles) != "" {
-		var profiles []PlaylistProfile
-		if err := json.Unmarshal([]byte(rawProfiles), &profiles); err == nil && len(profiles) > 0 {
-			for i := range profiles {
-				profiles[i].Normalize()
+	primary := DefaultProfile()
+	primary.Name = getCfgString("playlist_name", primary.Name)
+	primary.Enabled = true
+	primary.RefreshIntervalDays = getCfgFloat("refresh_interval_days", primary.RefreshIntervalDays)
+	primary.RotationMode = getCfgString("rotation_mode", primary.RotationMode)
+	primary.RotationCount = getCfgInt("rotation_count", primary.RotationCount)
+
+	primary.TotalTracks = getCfgInt("total_tracks", primary.TotalTracks)
+	primary.MaxTotalMinutes = getCfgInt("max_total_minutes", primary.MaxTotalMinutes)
+	primary.FavoritesPercent = getCfgInt("favorites_percent", primary.FavoritesPercent)
+	primary.UnplayedPercent = getCfgInt("unplayed_percent", primary.UnplayedPercent)
+	primary.RecentPercent = getCfgInt("recent_percent", primary.RecentPercent)
+	primary.RatedPercent = getCfgInt("rated_percent", primary.RatedPercent)
+	primary.AllowFallback = getCfgBool("allow_fallback", primary.AllowFallback)
+
+	primary.MaxTracksPerArtist = getCfgInt("max_tracks_per_artist", primary.MaxTracksPerArtist)
+	primary.MaxTracksPerAlbum = getCfgInt("max_tracks_per_album", primary.MaxTracksPerAlbum)
+	primary.MaxGenrePercent = getCfgInt("max_genre_percent", primary.MaxGenrePercent)
+	primary.NoConsecutiveArtist = getCfgBool("no_consecutive_artist", primary.NoConsecutiveArtist)
+	primary.CooldownRuns = getCfgInt("cooldown_runs", primary.CooldownRuns)
+
+	primary.MinPlayCount = getCfgInt("min_play_count", primary.MinPlayCount)
+	primary.MaxPlayCount = getCfgInt("max_play_count", primary.MaxPlayCount)
+	primary.MinDaysSincePlayed = getCfgInt("min_days_since_played", primary.MinDaysSincePlayed)
+	primary.ExcludeRecentDays = getCfgInt("exclude_recent_days", primary.ExcludeRecentDays)
+
+	primary.MinYear = getCfgInt("min_year", primary.MinYear)
+	primary.MaxYear = getCfgInt("max_year", primary.MaxYear)
+	primary.MinRating = getCfgInt("min_rating", primary.MinRating)
+
+	primary.MinDuration = getCfgInt("min_duration", primary.MinDuration)
+	primary.MaxDuration = getCfgInt("max_duration", primary.MaxDuration)
+	primary.ExcludePlayed = getCfgBool("exclude_played", primary.ExcludePlayed)
+	primary.BlacklistArtists = getCfgString("blacklist_artists", primary.BlacklistArtists)
+	primary.BlacklistGenres = getCfgString("blacklist_genres", primary.BlacklistGenres)
+	primary.BlacklistTitles = getCfgString("blacklist_titles", primary.BlacklistTitles)
+	primary.BlacklistAlbums = getCfgString("blacklist_albums", primary.BlacklistAlbums)
+	primary.BlacklistPaths = getCfgString("blacklist_paths", primary.BlacklistPaths)
+
+	primary.WhitelistArtists = getCfgString("whitelist_artists", primary.WhitelistArtists)
+	primary.WhitelistGenres = getCfgString("whitelist_genres", primary.WhitelistGenres)
+	primary.WhitelistAlbums = getCfgString("whitelist_albums", primary.WhitelistAlbums)
+	primary.WhitelistPaths = getCfgString("whitelist_paths", primary.WhitelistPaths)
+	primary.WhitelistMatchMode = getCfgString("whitelist_match_mode", primary.WhitelistMatchMode)
+	primary.Normalize()
+
+	profiles := []PlaylistProfile{primary}
+
+	if rawExtra, ok := pdk.GetConfig("extra_profiles_json"); ok && strings.TrimSpace(rawExtra) != "" {
+		var rawItems []json.RawMessage
+		if err := json.Unmarshal([]byte(rawExtra), &rawItems); err != nil {
+			pdk.Log(pdk.LogWarn, fmt.Sprintf("[NaviWeaver] Could not parse 'extra_profiles_json': %v", err))
+		} else {
+			for i, rawItem := range rawItems {
+				extra := DefaultProfile()
+				if err := json.Unmarshal(rawItem, &extra); err != nil {
+					pdk.Log(pdk.LogWarn, fmt.Sprintf("[NaviWeaver] Skipping invalid extra profile #%d: %v", i+1, err))
+					continue
+				}
+				extra.Normalize()
+				profiles = append(profiles, extra)
 			}
-			cfg.Profiles = profiles
-			return cfg
 		}
-		pdk.Log(pdk.LogWarn, "[NaviWeaver] Could not parse 'profiles' config array; falling back to default/legacy settings.")
 	}
 
-	// Legacy single-profile fallback (v0.2 configs)
-	legacy := DefaultProfile()
-	legacy.Name = getCfgString("playlist_name", legacy.Name)
-	legacy.RotationMode = getCfgString("rotation_mode", legacy.RotationMode)
-	legacy.RotationCount = getCfgInt("rotation_count", legacy.RotationCount)
-	legacy.TotalTracks = getCfgInt("total_tracks", legacy.TotalTracks)
-	legacy.FavoritesPercent = getCfgInt("favorites_percent", legacy.FavoritesPercent)
-	legacy.UnplayedPercent = getCfgInt("unplayed_percent", legacy.UnplayedPercent)
-	legacy.RecentPercent = getCfgInt("recent_percent", legacy.RecentPercent)
-	legacy.AllowFallback = getCfgBool("allow_fallback", legacy.AllowFallback)
-	legacy.MinDuration = getCfgInt("min_duration", legacy.MinDuration)
-	legacy.MaxDuration = getCfgInt("max_duration", legacy.MaxDuration)
-	legacy.ExcludePlayed = getCfgBool("exclude_played", legacy.ExcludePlayed)
-	legacy.BlacklistArtists = getCfgString("blacklist_artists", legacy.BlacklistArtists)
-	legacy.BlacklistGenres = getCfgString("blacklist_genres", legacy.BlacklistGenres)
-	legacy.BlacklistTitles = getCfgString("blacklist_titles", legacy.BlacklistTitles)
-	legacy.WhitelistArtists = getCfgString("whitelist_artists", legacy.WhitelistArtists)
-	legacy.WhitelistGenres = getCfgString("whitelist_genres", legacy.WhitelistGenres)
-	legacy.WhitelistMatchMode = getCfgString("whitelist_match_mode", legacy.WhitelistMatchMode)
-	legacy.Normalize()
-
-	cfg.Profiles = []PlaylistProfile{legacy}
+	cfg.Profiles = profiles
 	return cfg
+}
+
+func getCfgFloat(key string, fallback float64) float64 {
+	val, ok := pdk.GetConfig(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+	if err != nil {
+		return fallback
+	}
+	return f
 }
 
 func getCfgString(key, fallback string) string {
