@@ -2,20 +2,20 @@
   "$schema": "https://raw.githubusercontent.com/navidrome/navidrome/refs/heads/master/plugins/manifest-schema.json",
   "name": "NaviWeaver",
   "author": "aliamus",
-  "version": "2.0.0",
-  "description": "Dynamic, rule-based playlist weaving engine with mix percentages, blacklists, whitelists, smart fallbacks, and playlist rotation for Navidrome.",
+  "version": "0.3.0",
+  "description": "Multi-profile, rule-based playlist weaving engine with mix percentages, variety/anti-fatigue rules, history & era filters, blacklists/whitelists, smart fallbacks, cooldowns, and unlocked playlist rotation for Navidrome.",
   "permissions": {
     "subsonicapi": {
-      "reason": "Queries your library (starred, random, and recently added songs) and creates or updates playlists via Navidrome's internal Subsonic API."
+      "reason": "Queries your library (starred, random, recent, genre, and album songs) and creates or updates playlists via Navidrome's internal Subsonic API."
     },
     "users": {
       "reason": "Required by the Subsonic API host service to operate within the configured user's library context."
     },
     "scheduler": {
-      "reason": "Schedules recurring background playlist generation jobs and one-time immediate runs."
+      "reason": "Schedules recurring checks for due profiles and optional immediate runs."
     },
     "kvstore": {
-      "reason": "Stores playlist rotation state across restarts so rotating playlists advance in order."
+      "reason": "Persists per-profile rotation slots, last refresh timestamps, and track cooldown history across restarts."
     }
   },
   "config": {
@@ -28,133 +28,319 @@
           "description": "Username whose library, favorites, and playlists NaviWeaver will manage.",
           "default": ""
         },
-        "playlist_name": {
-          "type": "string",
-          "title": "Base Playlist Name",
-          "description": "Target playlist name. In Rotate mode, NaviWeaver appends ' #1', ' #2', etc.",
-          "default": "NaviWeaver Mix"
-        },
         "schedule_cron": {
           "type": "string",
-          "title": "Schedule (Cron Expression)",
-          "description": "Standard 5-field cron expression for automatic runs (e.g. '0 4 * * *' for daily at 04:00).",
-          "default": "0 4 * * *"
+          "title": "Check Schedule (Cron Expression)",
+          "description": "How often NaviWeaver checks which profiles are due for refresh (e.g. '0 * * * *' for hourly, or '0 4 * * *' for daily at 04:00).",
+          "default": "0 * * * *"
         },
         "run_now": {
           "type": "boolean",
-          "title": "Run Immediately on Reload/Startup",
-          "description": "When enabled, queues a one-time playlist generation immediately after the plugin initializes.",
+          "title": "Run Due Profiles Immediately on Reload/Startup",
+          "description": "When enabled, queues an immediate check right after the plugin initializes.",
           "default": false
         },
-        "total_tracks": {
-          "type": "integer",
-          "title": "Target Track Count",
-          "description": "Total number of songs to include in the generated playlist.",
-          "minimum": 1,
-          "maximum": 1000,
-          "default": 100
-        },
-        "favorites_percent": {
-          "type": "integer",
-          "title": "Favorites / Starred (%)",
-          "description": "Percentage of starred songs. WARNING: If Favorites + Unplayed + Recent totals LESS than 100%, the remaining slots up to 100% will automatically be filled with random tracks (still respecting your blacklist/whitelist rules). If the total exceeds 100%, percentages are scaled down proportionally.",
-          "minimum": 0,
-          "maximum": 100,
-          "default": 30
-        },
-        "unplayed_percent": {
-          "type": "integer",
-          "title": "Unplayed Songs (%)",
-          "description": "Percentage of unplayed tracks (playCount == 0). WARNING: Any total percentage under 100% fills the rest up to 100% with random tracks.",
-          "minimum": 0,
-          "maximum": 100,
-          "default": 50
-        },
-        "recent_percent": {
-          "type": "integer",
-          "title": "Recently Added (%)",
-          "description": "Percentage of songs from recently added albums. WARNING: Any total percentage under 100% fills the rest up to 100% with random tracks.",
-          "minimum": 0,
-          "maximum": 100,
-          "default": 0
-        },
-        "allow_fallback": {
-          "type": "boolean",
-          "title": "Enable Smart Fallback",
-          "description": "If a pool (like Favorites or Unplayed) doesn't have enough matching songs, relax constraints (e.g. pick least-played starred tracks or random tracks) to hit the target count.",
-          "default": true
-        },
-        "min_duration": {
-          "type": "integer",
-          "title": "Blacklist: Min Track Length (seconds)",
-          "description": "Exclude songs shorter than this many seconds (e.g. 40). Set to 0 to disable.",
-          "minimum": 0,
-          "default": 40
-        },
-        "max_duration": {
-          "type": "integer",
-          "title": "Blacklist: Max Track Length (seconds)",
-          "description": "Exclude songs longer than this many seconds. Set to 0 to disable.",
-          "minimum": 0,
-          "default": 0
-        },
-        "exclude_played": {
-          "type": "boolean",
-          "title": "Blacklist: Exclude Previously Played Tracks from Random Fill",
-          "description": "When enabled, random fill tracks also exclude songs with playCount > 0 (favorites/recent still follow their own rules or fallback).",
-          "default": false
-        },
-        "blacklist_artists": {
-          "type": "string",
-          "title": "Blacklist: Artists",
-          "description": "Comma-separated artist patterns to exclude. Case-insensitive, supports '*' wildcards (e.g. 'Nickelback, *Karaoke*, Various*').",
-          "default": ""
-        },
-        "blacklist_genres": {
-          "type": "string",
-          "title": "Blacklist: Genres",
-          "description": "Comma-separated genre patterns to exclude. Case-insensitive, supports '*' wildcards (e.g. 'Podcast, Audiobook, *Christmas*').",
-          "default": ""
-        },
-        "blacklist_titles": {
-          "type": "string",
-          "title": "Blacklist: Song Titles",
-          "description": "Comma-separated title patterns to exclude. Case-insensitive, supports '*' wildcards (e.g. '*Intro*, *Skit*, *Interlude*').",
-          "default": ""
-        },
-        "whitelist_artists": {
-          "type": "string",
-          "title": "Whitelist: Artists (Optional)",
-          "description": "If set, ONLY matching artists can be added. Comma-separated, case-insensitive, supports '*' wildcards (e.g. 'Bach, *Mozart*').",
-          "default": ""
-        },
-        "whitelist_genres": {
-          "type": "string",
-          "title": "Whitelist: Genres (Optional)",
-          "description": "If set, ONLY matching genres can be added. Comma-separated, case-insensitive, supports '*' wildcards (e.g. 'Classical, *Baroque*').",
-          "default": ""
-        },
-        "whitelist_match_mode": {
-          "type": "string",
-          "title": "Whitelist Match Mode",
-          "description": "When both Whitelist Artists and Whitelist Genres are set: 'any' matches either list; 'all' requires matching both.",
-          "enum": ["any", "all"],
-          "default": "any"
-        },
-        "rotation_mode": {
-          "type": "string",
-          "title": "Playlist Rotation Mode",
-          "description": "'replace' always overwrites the same playlist. 'rotate' keeps multiple numbered playlists in rotation and overwrites the oldest slot each run.",
-          "enum": ["replace", "rotate"],
-          "default": "replace"
-        },
-        "rotation_count": {
-          "type": "integer",
-          "title": "Playlists to Keep in Rotation",
-          "description": "Used when Rotation Mode is 'rotate'. For example, 5 keeps 'NaviWeaver Mix #1' through '#5' in rotation.",
-          "minimum": 2,
-          "maximum": 50,
-          "default": 5
+        "profiles": {
+          "type": "array",
+          "title": "Playlist Profiles",
+          "description": "Define one or more independent playlist profiles. Each profile has its own rules, refresh lifetime, and rotation settings.",
+          "default": [
+            {
+              "name": "NaviWeaver Mix",
+              "enabled": true,
+              "refresh_interval_days": 1,
+              "rotation_mode": "rotate",
+              "rotation_count": 5,
+              "total_tracks": 100,
+              "max_total_minutes": 0,
+              "favorites_percent": 30,
+              "unplayed_percent": 50,
+              "recent_percent": 0,
+              "rated_percent": 0,
+              "allow_fallback": true,
+              "max_tracks_per_artist": 2,
+              "max_tracks_per_album": 1,
+              "no_consecutive_artist": true,
+              "cooldown_runs": 2,
+              "max_genre_percent": 0,
+              "min_play_count": 0,
+              "max_play_count": 0,
+              "min_days_since_played": 0,
+              "exclude_recent_days": 0,
+              "min_year": 0,
+              "max_year": 0,
+              "min_rating": 0,
+              "min_duration": 40,
+              "max_duration": 0,
+              "exclude_played": false,
+              "blacklist_artists": "",
+              "blacklist_genres": "",
+              "blacklist_titles": "",
+              "blacklist_albums": "",
+              "blacklist_paths": "",
+              "whitelist_artists": "",
+              "whitelist_genres": "",
+              "whitelist_albums": "",
+              "whitelist_paths": "",
+              "whitelist_match_mode": "any"
+            }
+          ],
+          "items": {
+            "type": "object",
+            "title": "Profile",
+            "required": ["name"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "title": "Playlist Name",
+                "description": "Base playlist name. In Rotate mode, NaviWeaver appends ' #1', ' #2', etc.",
+                "default": "NaviWeaver Mix"
+              },
+              "enabled": {
+                "type": "boolean",
+                "title": "Enabled",
+                "default": true
+              },
+              "refresh_interval_days": {
+                "type": "number",
+                "title": "Playlist Lifetime (days)",
+                "description": "How long this playlist lives before regenerating/rotating (e.g. 1 = daily, 7 = weekly, 0.5 = every 12h, 0 = regenerate on every scheduler tick).",
+                "minimum": 0,
+                "default": 1
+              },
+              "rotation_mode": {
+                "type": "string",
+                "title": "Rotation Mode",
+                "description": "'replace' always overwrites the same playlist. 'rotate' keeps multiple numbered playlists in rotation.",
+                "enum": ["replace", "rotate"],
+                "default": "replace"
+              },
+              "rotation_count": {
+                "type": "integer",
+                "title": "Playlists in Rotation",
+                "description": "Number of numbered playlists to keep when Rotation Mode is 'rotate' (unlocked; e.g. 5, 10, 20+).",
+                "minimum": 2,
+                "default": 5
+              },
+              "total_tracks": {
+                "type": "integer",
+                "title": "Target Track Count",
+                "minimum": 1,
+                "maximum": 2000,
+                "default": 100
+              },
+              "max_total_minutes": {
+                "type": "integer",
+                "title": "Max Total Playlist Duration (minutes)",
+                "description": "Optional duration cap (e.g. 60 for a 1-hour commute mix). Set to 0 to disable.",
+                "minimum": 0,
+                "default": 0
+              },
+              "favorites_percent": {
+                "type": "integer",
+                "title": "Favorites / Starred (%)",
+                "description": "WARNING: If Favorites + Unplayed + Recent + Rated totals LESS than 100%, remaining slots are filled with random tracks (still respecting all rules). Totals over 100% are scaled down proportionally.",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 30
+              },
+              "unplayed_percent": {
+                "type": "integer",
+                "title": "Unplayed Songs (%)",
+                "description": "Percentage of unplayed tracks (playCount == 0). Totals under 100% fill the rest with random tracks.",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 50
+              },
+              "recent_percent": {
+                "type": "integer",
+                "title": "Recently Added (%)",
+                "description": "Percentage of songs from recently added albums. Totals under 100% fill the rest with random tracks.",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 0
+              },
+              "rated_percent": {
+                "type": "integer",
+                "title": "Rated Tracks (%)",
+                "description": "Percentage of tracks with a star rating >= min_rating (or >= 1 if min_rating is 0). Totals under 100% fill the rest with random tracks.",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 0
+              },
+              "allow_fallback": {
+                "type": "boolean",
+                "title": "Enable Smart Fallback",
+                "description": "Relaxes pool constraints (e.g. picking least-played songs) if a pool doesn't have enough matching tracks.",
+                "default": true
+              },
+              "max_tracks_per_artist": {
+                "type": "integer",
+                "title": "Variety: Max Tracks per Artist",
+                "description": "Limit how many songs from the same artist can appear. 0 = unlimited.",
+                "minimum": 0,
+                "default": 0
+              },
+              "max_tracks_per_album": {
+                "type": "integer",
+                "title": "Variety: Max Tracks per Album",
+                "description": "Limit how many songs from the same album can appear. 0 = unlimited.",
+                "minimum": 0,
+                "default": 0
+              },
+              "no_consecutive_artist": {
+                "type": "boolean",
+                "title": "Variety: No Back-to-Back Same Artist",
+                "description": "Reorders the final playlist to avoid placing two songs by the same artist in a row.",
+                "default": true
+              },
+              "cooldown_runs": {
+                "type": "integer",
+                "title": "Variety: Cooldown (Last N Runs)",
+                "description": "Avoid repeating songs that appeared in the last N generated playlists for this profile. 0 = disabled.",
+                "minimum": 0,
+                "default": 0
+              },
+              "max_genre_percent": {
+                "type": "integer",
+                "title": "Variety: Max Share per Genre (%)",
+                "description": "Cap any single genre to at most this % of target tracks (e.g. 40). 0 = unlimited.",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 0
+              },
+              "min_play_count": {
+                "type": "integer",
+                "title": "History: Min Play Count",
+                "description": "Only include songs played at least this many times. 0 = disabled.",
+                "minimum": 0,
+                "default": 0
+              },
+              "max_play_count": {
+                "type": "integer",
+                "title": "History: Max Play Count",
+                "description": "Only include songs played at most this many times (e.g. 3 for forgotten gems). 0 = unlimited.",
+                "minimum": 0,
+                "default": 0
+              },
+              "min_days_since_played": {
+                "type": "integer",
+                "title": "History: Not Played in Last X Days",
+                "description": "Only include unplayed songs or songs last played at least X days ago. 0 = disabled.",
+                "minimum": 0,
+                "default": 0
+              },
+              "exclude_recent_days": {
+                "type": "integer",
+                "title": "History: Exclude Played Within Last X Days",
+                "description": "Skip songs played within the last X days. 0 = disabled.",
+                "minimum": 0,
+                "default": 0
+              },
+              "min_year": {
+                "type": "integer",
+                "title": "Era: Min Year",
+                "description": "Only include tracks from this year or newer (e.g. 1990). 0 = disabled.",
+                "minimum": 0,
+                "default": 0
+              },
+              "max_year": {
+                "type": "integer",
+                "title": "Era: Max Year",
+                "description": "Only include tracks from this year or older (e.g. 1999). 0 = disabled.",
+                "minimum": 0,
+                "default": 0
+              },
+              "min_rating": {
+                "type": "integer",
+                "title": "Metadata: Min Star Rating (0–5)",
+                "description": "Only include tracks rated at least this many stars. 0 = disabled.",
+                "minimum": 0,
+                "maximum": 5,
+                "default": 0
+              },
+              "min_duration": {
+                "type": "integer",
+                "title": "Blacklist: Min Track Length (seconds)",
+                "description": "Exclude songs shorter than this many seconds (e.g. 40). 0 = disabled.",
+                "minimum": 0,
+                "default": 40
+              },
+              "max_duration": {
+                "type": "integer",
+                "title": "Blacklist: Max Track Length (seconds)",
+                "description": "Exclude songs longer than this many seconds. 0 = disabled.",
+                "minimum": 0,
+                "default": 0
+              },
+              "exclude_played": {
+                "type": "boolean",
+                "title": "Blacklist: Exclude Played from Random Fill",
+                "description": "When enabled, random fill only uses tracks with playCount == 0.",
+                "default": false
+              },
+              "blacklist_artists": {
+                "type": "string",
+                "title": "Blacklist: Artists",
+                "description": "Comma-separated patterns (case-insensitive, '*' wildcard).",
+                "default": ""
+              },
+              "blacklist_genres": {
+                "type": "string",
+                "title": "Blacklist: Genres",
+                "description": "Comma-separated patterns (case-insensitive, '*' wildcard).",
+                "default": ""
+              },
+              "blacklist_titles": {
+                "type": "string",
+                "title": "Blacklist: Song Titles",
+                "description": "Comma-separated patterns (case-insensitive, '*' wildcard).",
+                "default": ""
+              },
+              "blacklist_albums": {
+                "type": "string",
+                "title": "Blacklist: Albums",
+                "description": "Comma-separated patterns (case-insensitive, '*' wildcard, e.g. '*Live*, *Soundtrack*').",
+                "default": ""
+              },
+              "blacklist_paths": {
+                "type": "string",
+                "title": "Blacklist: File Paths / Folders",
+                "description": "Comma-separated path patterns (case-insensitive, '*' wildcard, e.g. '*/Kids/*, */Podcasts/*').",
+                "default": ""
+              },
+              "whitelist_artists": {
+                "type": "string",
+                "title": "Whitelist: Artists (Optional)",
+                "description": "If set, ONLY matching artists are allowed.",
+                "default": ""
+              },
+              "whitelist_genres": {
+                "type": "string",
+                "title": "Whitelist: Genres (Optional)",
+                "description": "If set, ONLY matching genres are allowed (exact genre names also auto-fetch via getSongsByGenre).",
+                "default": ""
+              },
+              "whitelist_albums": {
+                "type": "string",
+                "title": "Whitelist: Albums (Optional)",
+                "description": "If set, ONLY matching albums are allowed.",
+                "default": ""
+              },
+              "whitelist_paths": {
+                "type": "string",
+                "title": "Whitelist: File Paths / Folders (Optional)",
+                "description": "If set, ONLY matching file paths are allowed.",
+                "default": ""
+              },
+              "whitelist_match_mode": {
+                "type": "string",
+                "title": "Whitelist Match Mode",
+                "enum": ["any", "all"],
+                "default": "any"
+              }
+            }
+          }
         }
       },
       "required": ["username"]
@@ -164,53 +350,16 @@
       "elements": [
         {
           "type": "Group",
-          "label": "Target & Schedule",
+          "label": "Global Settings",
           "elements": [
             { "type": "Control", "scope": "#/properties/username" },
-            { "type": "Control", "scope": "#/properties/playlist_name" },
             { "type": "Control", "scope": "#/properties/schedule_cron" },
             { "type": "Control", "scope": "#/properties/run_now" }
           ]
         },
         {
-          "type": "Group",
-          "label": "Playlist Size & Mix Percentages (Totals < 100% fill the rest with random songs)",
-          "elements": [
-            { "type": "Control", "scope": "#/properties/total_tracks" },
-            { "type": "Control", "scope": "#/properties/favorites_percent" },
-            { "type": "Control", "scope": "#/properties/unplayed_percent" },
-            { "type": "Control", "scope": "#/properties/recent_percent" },
-            { "type": "Control", "scope": "#/properties/allow_fallback" }
-          ]
-        },
-        {
-          "type": "Group",
-          "label": "Blacklist (Exclusions)",
-          "elements": [
-            { "type": "Control", "scope": "#/properties/min_duration" },
-            { "type": "Control", "scope": "#/properties/max_duration" },
-            { "type": "Control", "scope": "#/properties/exclude_played" },
-            { "type": "Control", "scope": "#/properties/blacklist_artists" },
-            { "type": "Control", "scope": "#/properties/blacklist_genres" },
-            { "type": "Control", "scope": "#/properties/blacklist_titles" }
-          ]
-        },
-        {
-          "type": "Group",
-          "label": "Whitelist (Optional Inclusions)",
-          "elements": [
-            { "type": "Control", "scope": "#/properties/whitelist_artists" },
-            { "type": "Control", "scope": "#/properties/whitelist_genres" },
-            { "type": "Control", "scope": "#/properties/whitelist_match_mode" }
-          ]
-        },
-        {
-          "type": "Group",
-          "label": "Playlist Rotation",
-          "elements": [
-            { "type": "Control", "scope": "#/properties/rotation_mode" },
-            { "type": "Control", "scope": "#/properties/rotation_count" }
-          ]
+          "type": "Control",
+          "scope": "#/properties/profiles"
         }
       ]
     }

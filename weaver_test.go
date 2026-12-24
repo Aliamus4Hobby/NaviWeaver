@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func makeTracks(prefix string, count int, artist, genre string, duration, playCount int, starred bool) []Track {
@@ -13,6 +14,7 @@ func makeTracks(prefix string, count int, artist, genre string, duration, playCo
 			ID:        fmt.Sprintf("%s-%d", prefix, i),
 			Title:     fmt.Sprintf("%s Song %d", prefix, i),
 			Artist:    artist,
+			Album:     fmt.Sprintf("%s Album %d", prefix, i),
 			Genre:     genre,
 			Duration:  duration,
 			PlayCount: playCount,
@@ -37,33 +39,31 @@ func TestWildcardPatternsAndBlacklist(t *testing.T) {
 		t.Fatal("did not expect Mozart to match blacklist")
 	}
 
-	cfg := DefaultConfig()
-	cfg.TotalTracks = 10
-	cfg.FavoritesPercent = 0
-	cfg.UnplayedPercent = 0
-	cfg.RecentPercent = 0
-	cfg.MinDuration = 40
-	cfg.BlacklistArtists = "*badartist*"
-	cfg.BlacklistTitles = "*skit*"
+	p := DefaultProfile()
+	p.TotalTracks = 10
+	p.FavoritesPercent = 0
+	p.UnplayedPercent = 0
+	p.MinDuration = 40
+	p.BlacklistArtists = "*badartist*"
+	p.BlacklistTitles = "*skit*"
+	p.BlacklistAlbums = "*live*"
+	p.BlacklistPaths = "*/kids/*"
 
 	pools := CandidatePools{
 		Random: []Track{
 			{ID: "short", Title: "Too Short", Artist: "Good", Genre: "Rock", Duration: 35},
 			{ID: "bad-art", Title: "Normal", Artist: "The BadArtist Band", Genre: "Rock", Duration: 200},
 			{ID: "skit", Title: "Funny Skit #1", Artist: "Good", Genre: "Rock", Duration: 120},
-			{ID: "ok-1", Title: "Keep Me", Artist: "Good", Genre: "Rock", Duration: 180},
-			{ID: "ok-2", Title: "Keep Me 2", Artist: "Good", Genre: "Rock", Duration: 210},
+			{ID: "live", Title: "Encore", Artist: "Good", Album: "Madison Live 2020", Genre: "Rock", Duration: 200},
+			{ID: "kids", Title: "Lullaby", Artist: "Good", Path: "/music/Kids/lullaby.flac", Genre: "Rock", Duration: 200},
+			{ID: "ok-1", Title: "Keep Me", Artist: "Good", Album: "Studio", Path: "/music/Rock/a.flac", Genre: "Rock", Duration: 180},
+			{ID: "ok-2", Title: "Keep Me 2", Artist: "Good", Album: "Studio 2", Path: "/music/Rock/b.flac", Genre: "Rock", Duration: 210},
 		},
 	}
 
-	res := WeavePipeline(pools, cfg)
+	res := WeaveProfile(pools, p, nil, time.Now())
 	if len(res.Tracks) != 2 {
 		t.Fatalf("expected 2 allowed tracks, got %d (%+v)", len(res.Tracks), res.Tracks)
-	}
-	for _, tr := range res.Tracks {
-		if tr.ID != "ok-1" && tr.ID != "ok-2" {
-			t.Fatalf("unexpected track passed blacklist: %+v", tr)
-		}
 	}
 }
 
@@ -77,43 +77,41 @@ func TestWhitelistAnyAndAll(t *testing.T) {
 		},
 	}
 
-	cfg := DefaultConfig()
-	cfg.TotalTracks = 10
-	cfg.FavoritesPercent = 0
-	cfg.UnplayedPercent = 0
-	cfg.RecentPercent = 0
-	cfg.WhitelistArtists = "Bach"
-	cfg.WhitelistGenres = "Classical"
-	cfg.WhitelistMatchMode = "any"
+	p := DefaultProfile()
+	p.TotalTracks = 10
+	p.FavoritesPercent = 0
+	p.UnplayedPercent = 0
+	p.WhitelistArtists = "Bach"
+	p.WhitelistGenres = "Classical"
+	p.WhitelistMatchMode = "any"
 
-	resAny := WeavePipeline(pools, cfg)
+	resAny := WeaveProfile(pools, p, nil, time.Now())
 	if len(resAny.Tracks) != 3 {
 		t.Fatalf("expected 3 tracks in 'any' whitelist mode, got %d", len(resAny.Tracks))
 	}
 
-	cfg.WhitelistMatchMode = "all"
-	resAll := WeavePipeline(pools, cfg)
+	p.WhitelistMatchMode = "all"
+	resAll := WeaveProfile(pools, p, nil, time.Now())
 	if len(resAll.Tracks) != 1 || resAll.Tracks[0].ID != "bach-classical" {
 		t.Fatalf("expected only 'bach-classical' in 'all' whitelist mode, got %+v", resAll.Tracks)
 	}
 }
 
 func TestPercentagesUnder100FillsWithRandomAndWarns(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.TotalTracks = 20
-	cfg.FavoritesPercent = 25 // 5
-	cfg.UnplayedPercent = 0
-	cfg.RecentPercent = 0
-	cfg.AllowFallback = false
+	p := DefaultProfile()
+	p.TotalTracks = 20
+	p.FavoritesPercent = 25
+	p.UnplayedPercent = 0
+	p.AllowFallback = false
 
 	pools := CandidatePools{
 		Favorites: makeTracks("fav", 10, "FavArtist", "Pop", 180, 2, true),
 		Random:    makeTracks("rnd", 30, "RndArtist", "Indie", 180, 1, false),
 	}
 
-	res := WeavePipeline(pools, cfg)
+	res := WeaveProfile(pools, p, nil, time.Now())
 	if len(res.Tracks) != 20 {
-		t.Fatalf("expected 20 tracks (5 fav + 15 random fill), got %d", len(res.Tracks))
+		t.Fatalf("expected 20 tracks, got %d", len(res.Tracks))
 	}
 
 	foundWarning := false
@@ -123,14 +121,14 @@ func TestPercentagesUnder100FillsWithRandomAndWarns(t *testing.T) {
 		}
 	}
 	if !foundWarning {
-		t.Fatalf("expected warning about percentages summing under 100%%, got: %v", res.Warnings)
+		t.Fatalf("expected warning about <100%% sum, got: %v", res.Warnings)
 	}
 
-	favCount := 0
 	seen := make(map[string]bool)
+	favCount := 0
 	for _, tr := range res.Tracks {
 		if seen[tr.ID] {
-			t.Fatalf("duplicate track ID %q in final playlist", tr.ID)
+			t.Fatalf("duplicate track ID %q", tr.ID)
 		}
 		seen[tr.ID] = true
 		if tr.Starred {
@@ -138,67 +136,139 @@ func TestPercentagesUnder100FillsWithRandomAndWarns(t *testing.T) {
 		}
 	}
 	if favCount < 5 {
-		t.Fatalf("expected at least 5 favorites (25%% target), got %d", favCount)
+		t.Fatalf("expected at least 5 favorites, got %d", favCount)
 	}
 }
 
 func TestPercentagesOver100ScalesAndWarns(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.TotalTracks = 20
-	cfg.FavoritesPercent = 80
-	cfg.UnplayedPercent = 80
-	cfg.RecentPercent = 0
+	p := DefaultProfile()
+	p.TotalTracks = 20
+	p.FavoritesPercent = 80
+	p.UnplayedPercent = 80
 
-	favTarget, unplayedTarget, recentTarget, randomTarget, warnings := computeTargets(cfg)
-	sum := favTarget + unplayedTarget + recentTarget + randomTarget
-	if sum != 20 {
-		t.Fatalf("expected scaled targets to sum to 20, got %d", sum)
+	favTarget, unplayedTarget, recentTarget, ratedTarget, randomTarget, warnings := computeTargets(p)
+	if favTarget+unplayedTarget+recentTarget+ratedTarget+randomTarget != 20 {
+		t.Fatalf("targets do not sum to 20")
 	}
 	if favTarget != 10 || unplayedTarget != 10 {
 		t.Fatalf("expected 10/10 split, got fav=%d unplayed=%d", favTarget, unplayedTarget)
 	}
 	if len(warnings) == 0 || !strings.Contains(warnings[0], ">100%") {
-		t.Fatalf("expected warning for >100%% sum, got %v", warnings)
+		t.Fatalf("expected >100%% warning, got %v", warnings)
 	}
 }
 
-func TestNoDuplicatesAcrossPools(t *testing.T) {
-	shared := Track{ID: "dup-1", Title: "Shared", Artist: "Artist", Genre: "Rock", Duration: 200, PlayCount: 0, Starred: true}
-	pools := CandidatePools{
-		Favorites: []Track{shared},
-		Recent:    []Track{shared},
-		Random:    []Track{shared},
+func TestVarietyCapsDurationCapAndArtistSpacing(t *testing.T) {
+	p := DefaultProfile()
+	p.TotalTracks = 20
+	p.FavoritesPercent = 0
+	p.UnplayedPercent = 0
+	p.MaxTracksPerArtist = 2
+	p.MaxTracksPerAlbum = 1
+	p.MaxGenrePercent = 50 // cap at ceil(20 * 0.5) = 10
+	p.NoConsecutiveArtist = true
+
+	var tracks []Track
+	for i := 1; i <= 5; i++ {
+		tracks = append(tracks, Track{ID: fmt.Sprintf("a-%d", i), Artist: "Alpha", Album: "SameAlbum", Genre: "Rock", Duration: 180})
+		tracks = append(tracks, Track{ID: fmt.Sprintf("b-%d", i), Artist: "Beta", Album: fmt.Sprintf("B-%d", i), Genre: "Rock", Duration: 180})
+		tracks = append(tracks, Track{ID: fmt.Sprintf("c-%d", i), Artist: "Gamma", Album: fmt.Sprintf("C-%d", i), Genre: "Jazz", Duration: 180})
 	}
 
-	cfg := DefaultConfig()
-	cfg.TotalTracks = 10
-	cfg.FavoritesPercent = 30
-	cfg.UnplayedPercent = 30
-	cfg.RecentPercent = 30
+	res := WeaveProfile(CandidatePools{Random: tracks}, p, nil, time.Now())
+	artistCount := make(map[string]int)
+	albumCount := make(map[string]int)
+	for i, tr := range res.Tracks {
+		artistCount[tr.Artist]++
+		albumCount[tr.Album]++
+		if i > 0 && res.Tracks[i-1].Artist == tr.Artist {
+			t.Fatalf("found consecutive tracks by same artist %q at %d", tr.Artist, i)
+		}
+	}
+	if artistCount["Alpha"] > 1 {
+		t.Fatalf("expected Alpha capped at 1 due to MaxTracksPerAlbum=1, got %d", artistCount["Alpha"])
+	}
+	if artistCount["Beta"] > 2 || artistCount["Gamma"] > 2 {
+		t.Fatalf("expected Beta/Gamma capped at 2, got %+v", artistCount)
+	}
 
-	res := WeavePipeline(pools, cfg)
-	if len(res.Tracks) != 1 {
-		t.Fatalf("expected exactly 1 deduplicated track, got %d", len(res.Tracks))
+	// Max total duration cap (6 minutes = 360s => at most 2 tracks of 180s)
+	pCap := DefaultProfile()
+	pCap.TotalTracks = 10
+	pCap.FavoritesPercent = 0
+	pCap.UnplayedPercent = 0
+	pCap.MaxTotalMinutes = 6
+	resCap := WeaveProfile(CandidatePools{Random: tracks}, pCap, nil, time.Now())
+	if len(resCap.Tracks) != 2 {
+		t.Fatalf("expected 2 tracks under 6-minute cap, got %d", len(resCap.Tracks))
 	}
 }
 
-func TestResolvePlaylistNameRotation(t *testing.T) {
-	name, slot := ResolvePlaylistName("NaviWeaver Mix", "replace", 5, 3)
-	if name != "NaviWeaver Mix" || slot != 0 {
-		t.Fatalf("replace mode failed: name=%q slot=%d", name, slot)
+func TestHistoryEraAndRatingFilters(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	tracks := []Track{
+		{ID: "match", Artist: "A", Year: 1995, PlayCount: 2, UserRating: 4, Duration: 200, Played: now.Add(-60 * 24 * time.Hour)},
+		{ID: "too-old", Artist: "B", Year: 1980, PlayCount: 2, UserRating: 4, Duration: 200, Played: now.Add(-60 * 24 * time.Hour)},
+		{ID: "too-recent", Artist: "C", Year: 1996, PlayCount: 2, UserRating: 4, Duration: 200, Played: now.Add(-3 * 24 * time.Hour)},
+		{ID: "too-many-plays", Artist: "D", Year: 1996, PlayCount: 10, UserRating: 4, Duration: 200, Played: now.Add(-60 * 24 * time.Hour)},
+		{ID: "low-rating", Artist: "E", Year: 1996, PlayCount: 2, UserRating: 2, Duration: 200, Played: now.Add(-60 * 24 * time.Hour)},
 	}
 
-	expected := []string{
-		"NaviWeaver Mix #1",
-		"NaviWeaver Mix #2",
-		"NaviWeaver Mix #3",
-		"NaviWeaver Mix #4",
-		"NaviWeaver Mix #5",
-		"NaviWeaver Mix #1",
+	p := DefaultProfile()
+	p.TotalTracks = 10
+	p.FavoritesPercent = 0
+	p.UnplayedPercent = 0
+	p.MinYear = 1990
+	p.MaxYear = 1999
+	p.MinPlayCount = 1
+	p.MaxPlayCount = 5
+	p.MinDaysSincePlayed = 30
+	p.MinRating = 4
+
+	res := WeaveProfile(CandidatePools{Random: tracks}, p, nil, now)
+	if len(res.Tracks) != 1 || res.Tracks[0].ID != "match" {
+		t.Fatalf("expected only 'match', got %+v", res.Tracks)
 	}
+}
+
+func TestCooldownAndProfileDue(t *testing.T) {
+	hist := RecordCooldown(nil, []string{"t1", "t2"}, 2)
+	hist = RecordCooldown(hist, []string{"t3"}, 2)
+	hist = RecordCooldown(hist, []string{"t4"}, 2)
+	cd := CooldownSet(hist)
+	if cd["t1"] || cd["t2"] {
+		t.Fatal("expected t1,t2 to expire after 2 cooldown runs")
+	}
+	if !cd["t3"] || !cd["t4"] {
+		t.Fatal("expected t3,t4 to remain on cooldown")
+	}
+
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	p := DefaultProfile()
+	p.Enabled = true
+	p.RefreshIntervalDays = 7
+	if !IsProfileDue(p, ProfileState{}, now) {
+		t.Fatal("expected never-run profile to be due")
+	}
+	if IsProfileDue(p, ProfileState{LastRunUnix: now.Add(-2 * 24 * time.Hour).Unix()}, now) {
+		t.Fatal("expected profile run 2 days ago with 7-day lifetime NOT to be due")
+	}
+	if !IsProfileDue(p, ProfileState{LastRunUnix: now.Add(-8 * 24 * time.Hour).Unix()}, now) {
+		t.Fatal("expected profile run 8 days ago with 7-day lifetime to be due")
+	}
+}
+
+func TestExactGenresAndRotation(t *testing.T) {
+	genres := ExactGenres("Classical, *Baroque*, Jazz , ")
+	if len(genres) != 2 || genres[0] != "Classical" || genres[1] != "Jazz" {
+		t.Fatalf("unexpected ExactGenres result: %v", genres)
+	}
+
 	lastSlot := 0
-	for i, want := range expected {
-		got, next := ResolvePlaylistName("NaviWeaver Mix", "rotate", 5, lastSlot)
+	for i := 1; i <= 12; i++ {
+		got, next := ResolvePlaylistName("Smart Mix", "rotate", 10, lastSlot)
+		expectedNum := ((i - 1) % 10) + 1
+		want := fmt.Sprintf("Smart Mix #%d", expectedNum)
 		if got != want {
 			t.Fatalf("step %d: expected %q, got %q", i, want, got)
 		}

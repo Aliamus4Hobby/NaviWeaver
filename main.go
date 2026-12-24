@@ -3,11 +3,14 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/extism/go-pdk"
 	"github.com/navidrome/navidrome/plugins/pdk/go/host"
@@ -18,7 +21,7 @@ import (
 const (
 	scheduleIDRecurring = "naviweaver_recurring"
 	scheduleIDImmediate = "naviweaver_immediate"
-	kvKeyRotationSlot   = "rotation_slot"
+	kvPrefixState       = "profile_state:"
 )
 
 type naviWeaver struct{}
@@ -33,7 +36,7 @@ func main() {
 	// Navidrome invokes exported lifecycle/scheduler callbacks, not main().
 }
 
-// OnInit registers the recurring schedule and optionally queues an immediate run.
+// OnInit registers the recurring check schedule and optionally queues an immediate run.
 func (p *naviWeaver) OnInit() error {
 	cfg := loadConfig()
 	if strings.TrimSpace(cfg.Username) == "" {
@@ -44,20 +47,23 @@ func (p *naviWeaver) OnInit() error {
 	if _, err := host.SchedulerScheduleRecurring(cfg.ScheduleCron, "weave", scheduleIDRecurring); err != nil {
 		return fmt.Errorf("failed to schedule recurring weave job (%s): %w", cfg.ScheduleCron, err)
 	}
-	pdk.Log(pdk.LogInfo, fmt.Sprintf("[NaviWeaver] Scheduled recurring weave job with cron %q.", cfg.ScheduleCron))
+	pdk.Log(pdk.LogInfo, fmt.Sprintf(
+		"[NaviWeaver] Scheduled recurring check with cron %q (%d profile(s) configured).",
+		cfg.ScheduleCron, len(cfg.Profiles),
+	))
 
 	if cfg.RunNow {
 		if _, err := host.SchedulerScheduleOneTime(2, "weave_now", scheduleIDImmediate); err != nil {
 			pdk.Log(pdk.LogWarn, fmt.Sprintf("[NaviWeaver] Failed to schedule immediate run: %v", err))
 		} else {
-			pdk.Log(pdk.LogInfo, "[NaviWeaver] Queued immediate playlist generation run.")
+			pdk.Log(pdk.LogInfo, "[NaviWeaver] Queued immediate check for due profiles.")
 		}
 	}
 
 	return nil
 }
 
-// OnCallback runs whenever a scheduled NaviWeaver job fires.
+// OnCallback runs whenever a scheduled NaviWeaver check fires.
 func (p *naviWeaver) OnCallback(req scheduler.SchedulerCallbackRequest) error {
 	pdk.Log(pdk.LogInfo, fmt.Sprintf("[NaviWeaver] Scheduler callback triggered (id=%s).", req.ScheduleID))
 
@@ -67,80 +73,136 @@ func (p *naviWeaver) OnCallback(req scheduler.SchedulerCallbackRequest) error {
 	}
 
 	client := &subsonicHostClient{username: cfg.Username}
+	now := time.Now()
+	forceRun := req.ScheduleID == scheduleIDImmediate
 
-	// Pull a healthy candidate pool so filtering/blacklists/whitelists have room to work.
-	fetchSize := cfg.TotalTracks * 5
+	ran := 0
+	for _, profile := range cfg.Profiles {
+		profile.Normalize()
+		if !profile.Enabled {
+			pdk.Log(pdk.LogInfo, fmt.Sprintf("[NaviWeaver] Profile %q is disabled; skipping.", profile.Name))
+			continue
+		}
+
+		state := readProfileState(profile.Name)
+		if !forceRun && !IsProfileDue(profile, state, now) {
+			pdk.Log(pdk.LogInfo, fmt.Sprintf(
+				"[NaviWeaver] Profile %q is not due yet (lifetime %.2f day(s)); skipping.",
+				profile.Name, profile.RefreshIntervalDays,
+			))
+			continue
+		}
+
+		if err := runProfile(client, profile, state, now); err != nil {
+			pdk.Log(pdk.LogError, fmt.Sprintf("[NaviWeaver] Profile %q failed: %v", profile.Name, err))
+			continue
+		}
+		ran++
+	}
+
+	pdk.Log(pdk.LogInfo, fmt.Sprintf("[NaviWeaver] Finished check. Updated %d profile(s).", ran))
+	return nil
+}
+
+func runProfile(client *subsonicHostClient, profile PlaylistProfile, state ProfileState, now time.Time) error {
+	fetchSize := profile.TotalTracks * 5
 	if fetchSize < 500 {
 		fetchSize = 500
 	}
-	pools, err := client.fetchCandidates(fetchSize, cfg.RecentPercent > 0)
+	genres := ExactGenres(profile.WhitelistGenres)
+
+	pools, err := client.fetchCandidates(fetchSize, profile.RecentPercent > 0, genres)
 	if err != nil {
 		return fmt.Errorf("failed to fetch candidates: %w", err)
 	}
 	pdk.Log(pdk.LogInfo, fmt.Sprintf(
-		"[NaviWeaver] Fetched %d favorites, %d recent, and %d random candidates.",
-		len(pools.Favorites), len(pools.Recent), len(pools.Random),
+		"[NaviWeaver] [%s] Fetched %d favorites, %d recent, %d by-genre, %d random candidates.",
+		profile.Name, len(pools.Favorites), len(pools.Recent), len(pools.ByGenre), len(pools.Random),
 	))
 
-	result := WeavePipeline(pools, cfg)
+	var cooldown map[string]bool
+	if profile.CooldownRuns > 0 {
+		cooldown = CooldownSet(state.CooldownHistory)
+	}
+
+	result := WeaveProfile(pools, profile, cooldown, now)
 	for _, w := range result.Warnings {
-		pdk.Log(pdk.LogWarn, "[NaviWeaver] "+w)
+		pdk.Log(pdk.LogWarn, fmt.Sprintf("[NaviWeaver] [%s] %s", profile.Name, w))
 	}
 	if len(result.Tracks) == 0 {
 		return fmt.Errorf("no tracks matched the configured rules; playlist was not updated")
 	}
 
-	// Resolve target playlist name (single replace vs rotation).
-	lastSlot := readRotationSlot()
-	targetName, nextSlot := ResolvePlaylistName(cfg.PlaylistName, cfg.RotationMode, cfg.RotationCount, lastSlot)
-
+	targetName, nextSlot := ResolvePlaylistName(profile.Name, profile.RotationMode, profile.RotationCount, state.LastSlot)
 	if err := client.syncPlaylist(targetName, result.Tracks); err != nil {
 		return fmt.Errorf("failed to sync playlist %q: %w", targetName, err)
 	}
 
-	if cfg.RotationMode == "rotate" {
-		if err := writeRotationSlot(nextSlot); err != nil {
-			pdk.Log(pdk.LogWarn, fmt.Sprintf("[NaviWeaver] Failed to persist rotation slot: %v", err))
+	// Update per-profile state in KVStore.
+	state.LastSlot = nextSlot
+	state.LastRunUnix = now.Unix()
+	if profile.CooldownRuns > 0 {
+		ids := make([]string, len(result.Tracks))
+		for i, t := range result.Tracks {
+			ids[i] = t.ID
 		}
+		state.CooldownHistory = RecordCooldown(state.CooldownHistory, ids, profile.CooldownRuns)
+	} else {
+		state.CooldownHistory = nil
+	}
+	if err := writeProfileState(profile.Name, state); err != nil {
+		pdk.Log(pdk.LogWarn, fmt.Sprintf("[NaviWeaver] [%s] Failed to persist state: %v", profile.Name, err))
 	}
 
 	pdk.Log(pdk.LogInfo, fmt.Sprintf(
-		"[NaviWeaver] Updated playlist %q with %d tracks.",
-		targetName, len(result.Tracks),
+		"[NaviWeaver] [%s] Updated playlist %q with %d tracks.",
+		profile.Name, targetName, len(result.Tracks),
 	))
 	return nil
 }
 
 // loadConfig reads plugin configuration values provided by Navidrome via Extism PDK.
+// Supports the new "profiles" array and falls back to legacy single-profile flat keys.
 func loadConfig() PluginConfig {
 	cfg := DefaultConfig()
-
-	cfg.Username = getCfgString("username", cfg.Username)
-	cfg.PlaylistName = getCfgString("playlist_name", cfg.PlaylistName)
+	cfg.Username = getCfgString("username", "")
 	cfg.ScheduleCron = getCfgString("schedule_cron", cfg.ScheduleCron)
 	cfg.RunNow = getCfgBool("run_now", cfg.RunNow)
 
-	cfg.TotalTracks = getCfgInt("total_tracks", cfg.TotalTracks)
-	cfg.FavoritesPercent = getCfgInt("favorites_percent", cfg.FavoritesPercent)
-	cfg.UnplayedPercent = getCfgInt("unplayed_percent", cfg.UnplayedPercent)
-	cfg.RecentPercent = getCfgInt("recent_percent", cfg.RecentPercent)
-	cfg.AllowFallback = getCfgBool("allow_fallback", cfg.AllowFallback)
+	if rawProfiles, ok := pdk.GetConfig("profiles"); ok && strings.TrimSpace(rawProfiles) != "" {
+		var profiles []PlaylistProfile
+		if err := json.Unmarshal([]byte(rawProfiles), &profiles); err == nil && len(profiles) > 0 {
+			for i := range profiles {
+				profiles[i].Normalize()
+			}
+			cfg.Profiles = profiles
+			return cfg
+		}
+		pdk.Log(pdk.LogWarn, "[NaviWeaver] Could not parse 'profiles' config array; falling back to default/legacy settings.")
+	}
 
-	cfg.MinDuration = getCfgInt("min_duration", cfg.MinDuration)
-	cfg.MaxDuration = getCfgInt("max_duration", cfg.MaxDuration)
-	cfg.ExcludePlayed = getCfgBool("exclude_played", cfg.ExcludePlayed)
-	cfg.BlacklistArtists = getCfgString("blacklist_artists", cfg.BlacklistArtists)
-	cfg.BlacklistGenres = getCfgString("blacklist_genres", cfg.BlacklistGenres)
-	cfg.BlacklistTitles = getCfgString("blacklist_titles", cfg.BlacklistTitles)
+	// Legacy single-profile fallback (v0.2 configs)
+	legacy := DefaultProfile()
+	legacy.Name = getCfgString("playlist_name", legacy.Name)
+	legacy.RotationMode = getCfgString("rotation_mode", legacy.RotationMode)
+	legacy.RotationCount = getCfgInt("rotation_count", legacy.RotationCount)
+	legacy.TotalTracks = getCfgInt("total_tracks", legacy.TotalTracks)
+	legacy.FavoritesPercent = getCfgInt("favorites_percent", legacy.FavoritesPercent)
+	legacy.UnplayedPercent = getCfgInt("unplayed_percent", legacy.UnplayedPercent)
+	legacy.RecentPercent = getCfgInt("recent_percent", legacy.RecentPercent)
+	legacy.AllowFallback = getCfgBool("allow_fallback", legacy.AllowFallback)
+	legacy.MinDuration = getCfgInt("min_duration", legacy.MinDuration)
+	legacy.MaxDuration = getCfgInt("max_duration", legacy.MaxDuration)
+	legacy.ExcludePlayed = getCfgBool("exclude_played", legacy.ExcludePlayed)
+	legacy.BlacklistArtists = getCfgString("blacklist_artists", legacy.BlacklistArtists)
+	legacy.BlacklistGenres = getCfgString("blacklist_genres", legacy.BlacklistGenres)
+	legacy.BlacklistTitles = getCfgString("blacklist_titles", legacy.BlacklistTitles)
+	legacy.WhitelistArtists = getCfgString("whitelist_artists", legacy.WhitelistArtists)
+	legacy.WhitelistGenres = getCfgString("whitelist_genres", legacy.WhitelistGenres)
+	legacy.WhitelistMatchMode = getCfgString("whitelist_match_mode", legacy.WhitelistMatchMode)
+	legacy.Normalize()
 
-	cfg.WhitelistArtists = getCfgString("whitelist_artists", cfg.WhitelistArtists)
-	cfg.WhitelistGenres = getCfgString("whitelist_genres", cfg.WhitelistGenres)
-	cfg.WhitelistMatchMode = getCfgString("whitelist_match_mode", cfg.WhitelistMatchMode)
-
-	cfg.RotationMode = getCfgString("rotation_mode", cfg.RotationMode)
-	cfg.RotationCount = getCfgInt("rotation_count", cfg.RotationCount)
-
-	cfg.Normalize()
+	cfg.Profiles = []PlaylistProfile{legacy}
 	return cfg
 }
 
@@ -176,20 +238,29 @@ func getCfgBool(key string, fallback bool) bool {
 	return b
 }
 
-func readRotationSlot() int {
-	raw, exists, err := host.KVStoreGet(kvKeyRotationSlot)
-	if err != nil || !exists {
-		return 0
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || n < 0 {
-		return 0
-	}
-	return n
+func stateKeyForProfile(name string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(name))))
+	return kvPrefixState + hex.EncodeToString(sum[:8])
 }
 
-func writeRotationSlot(slot int) error {
-	return host.KVStoreSet(kvKeyRotationSlot, []byte(strconv.Itoa(slot)))
+func readProfileState(name string) ProfileState {
+	raw, exists, err := host.KVStoreGet(stateKeyForProfile(name))
+	if err != nil || !exists || len(raw) == 0 {
+		return ProfileState{}
+	}
+	var state ProfileState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return ProfileState{}
+	}
+	return state
+}
+
+func writeProfileState(name string, state ProfileState) error {
+	data, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return host.KVStoreSet(stateKeyForProfile(name), data)
 }
 
 // subsonicHostClient calls Navidrome's internal Subsonic API host service.
@@ -198,24 +269,40 @@ type subsonicHostClient struct {
 }
 
 type subsonicSong struct {
-	ID        string  `json:"id"`
-	Title     string  `json:"title"`
-	Artist    string  `json:"artist"`
-	Genre     string  `json:"genre"`
-	Duration  int     `json:"duration"`
-	PlayCount int     `json:"playCount"`
-	Starred   *string `json:"starred"`
+	ID         string  `json:"id"`
+	Title      string  `json:"title"`
+	Artist     string  `json:"artist"`
+	Album      string  `json:"album"`
+	Genre      string  `json:"genre"`
+	Path       string  `json:"path"`
+	Year       int     `json:"year"`
+	Duration   int     `json:"duration"`
+	PlayCount  int     `json:"playCount"`
+	UserRating int     `json:"userRating"`
+	Starred    *string `json:"starred"`
+	Played     string  `json:"played"`
 }
 
 func (s subsonicSong) toTrack(forceStarred bool) Track {
+	var playedAt time.Time
+	if s.Played != "" {
+		if t, err := time.Parse(time.RFC3339, s.Played); err == nil {
+			playedAt = t
+		}
+	}
 	return Track{
-		ID:        s.ID,
-		Title:     s.Title,
-		Artist:    s.Artist,
-		Genre:     s.Genre,
-		Duration:  s.Duration,
-		PlayCount: s.PlayCount,
-		Starred:   forceStarred || s.Starred != nil,
+		ID:         s.ID,
+		Title:      s.Title,
+		Artist:     s.Artist,
+		Album:      s.Album,
+		Genre:      s.Genre,
+		Path:       s.Path,
+		Year:       s.Year,
+		Duration:   s.Duration,
+		PlayCount:  s.PlayCount,
+		UserRating: s.UserRating,
+		Starred:    forceStarred || s.Starred != nil,
+		Played:     playedAt,
 	}
 }
 
@@ -232,6 +319,9 @@ type subsonicEnvelope struct {
 		RandomSongs struct {
 			Song []subsonicSong `json:"song"`
 		} `json:"randomSongs"`
+		SongsByGenre struct {
+			Song []subsonicSong `json:"song"`
+		} `json:"songsByGenre"`
 		AlbumList2 struct {
 			Album []struct {
 				ID string `json:"id"`
@@ -276,10 +366,10 @@ func (c *subsonicHostClient) call(endpoint string, params url.Values) (*subsonic
 	return &env, nil
 }
 
-func (c *subsonicHostClient) fetchCandidates(randomSize int, fetchRecent bool) (CandidatePools, error) {
+func (c *subsonicHostClient) fetchCandidates(randomSize int, fetchRecent bool, exactGenres []string) (CandidatePools, error) {
 	var pools CandidatePools
 
-	// 1. Starred / Favorites (getStarred2 returns ID3-tagged songs including genre).
+	// 1. Starred / Favorites
 	favEnv, err := c.call("getStarred2", nil)
 	if err != nil {
 		return pools, err
@@ -288,7 +378,22 @@ func (c *subsonicHostClient) fetchCandidates(randomSize int, fetchRecent bool) (
 		pools.Favorites = append(pools.Favorites, s.toTrack(true))
 	}
 
-	// 2. Random discovery songs.
+	// 2. Direct genre fetch for exact whitelisted genres (guarantees hits even in huge libraries)
+	for _, genre := range exactGenres {
+		gParams := url.Values{}
+		gParams.Set("genre", genre)
+		gParams.Set("count", strconv.Itoa(min(randomSize, 500)))
+		gEnv, err := c.call("getSongsByGenre", gParams)
+		if err != nil {
+			pdk.Log(pdk.LogWarn, fmt.Sprintf("[NaviWeaver] getSongsByGenre(%q) failed: %v", genre, err))
+			continue
+		}
+		for _, s := range gEnv.SubsonicResponse.SongsByGenre.Song {
+			pools.ByGenre = append(pools.ByGenre, s.toTrack(false))
+		}
+	}
+
+	// 3. Random discovery songs
 	randParams := url.Values{}
 	randParams.Set("size", strconv.Itoa(min(randomSize, 500)))
 	randEnv, err := c.call("getRandomSongs", randParams)
@@ -299,7 +404,7 @@ func (c *subsonicHostClient) fetchCandidates(randomSize int, fetchRecent bool) (
 		pools.Random = append(pools.Random, s.toTrack(false))
 	}
 
-	// 3. Recently added songs (only fetched if recent_percent > 0).
+	// 4. Recently added songs (only fetched if recent_percent > 0)
 	if fetchRecent {
 		recParams := url.Values{}
 		recParams.Set("type", "newest")

@@ -4,7 +4,7 @@ go 1.25
 
 require (
 	github.com/extism/go-pdk v1.1.3
-	github.com/navidrome/navidrome/plugins/pdk/go v0.0.0-20261222220230-759695ae53a3
+	github.com/navidrome/navidrome/plugins/pdk/go v0.0.0-20261223191342-00ad42de3f6e
 )
 
 require (
